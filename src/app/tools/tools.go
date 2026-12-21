@@ -30,5 +30,15 @@ func validateDateFormat(s string) error {
 	return nil
 }
 
+// startOfDay turns a validated yyyy-MM-dd date into the local date-time that
+// Intervals.icu events use. An empty date stays empty.
+func startOfDay(date string) string {
+	if date == "" {
+		return ""
+	}
+
+	return date + "T00:00:00"
+}
+
 // ToolRegistration is a function that registers an MCP tool on the given server.
 type ToolRegistration func(server *mcp.Server)

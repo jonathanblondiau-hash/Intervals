@@ -72,3 +72,7 @@ Base : [0xalexb/intervals-icu-mcp](https://github.com/0xalexb/intervals-icu-mcp)
   d'autorisation.
 - `--allowed-users` et `JWT_SECRET` obligatoires en mode HTTP.
 - `GITHUB_CLIENT_ID` lu aussi depuis l'environnement.
+- `create_event` / `update_event` : la charge prévue est envoyée dans
+  `icu_training_load` (`training_load` n'existe pas dans l'API), la date sous forme
+  de date-heure locale, et les catégories annoncées sont celles de l'API (`RACE_A`,
+  `RACE_B`, `RACE_C`, pas `RACE`).

@@ -12,11 +12,11 @@ import (
 )
 
 type createEventArgs struct {
-	Name           string  `json:"name"                    jsonschema:"event name"`
-	StartDateLocal string  `json:"start_date_local"        jsonschema:"start date in yyyy-MM-dd format"`
-	Category       string  `json:"category"                jsonschema:"event category (WORKOUT, NOTE, RACE, SEASON_START)"`
-	Type           string  `json:"type,omitempty"          jsonschema:"sport type (e.g. Ride or Run or Swim)"`
-	Description    string  `json:"description,omitempty"   jsonschema:"event description or notes"`
+	Name           string   `json:"name"                    jsonschema:"event name"`
+	StartDateLocal string   `json:"start_date_local"        jsonschema:"start date in yyyy-MM-dd format"`
+	Category       string   `json:"category"                jsonschema:"event category: WORKOUT, NOTE, RACE_A, RACE_B, RACE_C, TARGET, PLAN, HOLIDAY, SICK, INJURED, SEASON_START, SET_EFTP, SET_FITNESS or FITNESS_DAYS"`
+	Type           string   `json:"type,omitempty"          jsonschema:"sport type (e.g. Ride or Run or Swim)"`
+	Description    string   `json:"description,omitempty"   jsonschema:"event description or notes"`
 	MovingTime     *float64 `json:"moving_time,omitempty"   jsonschema:"planned moving time in seconds"`
 	Distance       *float64 `json:"distance,omitempty"      jsonschema:"planned distance in meters"`
 	TrainingLoad   *float64 `json:"training_load,omitempty" jsonschema:"planned training load (TSS or similar)"`
@@ -48,7 +48,16 @@ func NewCreateEventTool(apiClient *intervals.Client) ToolRegistration {
 					return nil, nil, err
 				}
 
-				payload, err := json.Marshal(args)
+				payload, err := json.Marshal(eventPayload{
+					Name:           args.Name,
+					Description:    args.Description,
+					StartDateLocal: startOfDay(args.StartDateLocal),
+					Category:       args.Category,
+					Type:           args.Type,
+					MovingTime:     args.MovingTime,
+					Distance:       args.Distance,
+					TrainingLoad:   args.TrainingLoad,
+				})
 				if err != nil {
 					return nil, nil, fmt.Errorf("marshaling event body: %w", err)
 				}
