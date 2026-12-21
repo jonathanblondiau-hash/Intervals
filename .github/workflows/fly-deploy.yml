@@ -1,0 +1,87 @@
+name: Deploy to Fly.io
+
+on:
+  workflow_dispatch:
+    inputs:
+      org:
+        description: "Organisation Fly où créer l'app"
+        default: personal
+        required: true
+
+concurrency:
+  group: fly-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Install flyctl
+        run: |
+          curl -fsSL https://fly.io/install.sh -o "$RUNNER_TEMP/install.sh"
+          env -u FLY_API_TOKEN sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.fly/bin" >> "$GITHUB_PATH"
+          app=$(sed -n 's/^app = "\(.*\)"$/\1/p' fly.toml)
+          echo "APP=${app:?no app name in fly.toml}" >> "$GITHUB_ENV"
+
+      - name: Create the app if needed
+        env:
+          ORG: ${{ inputs.org }}
+        run: |
+          : "${FLY_API_TOKEN:?FLY_API_TOKEN is missing from the repository secrets}"
+          apps=$(flyctl apps list --json)
+          if ! jq -e --arg a "$APP" 'any(.[]?; .Name == $a)' <<<"$apps" >/dev/null; then
+            flyctl apps create "$APP" --org "$ORG"
+          fi
+
+      # Secrets absent from GitHub are left as they are on Fly, so they can be
+      # deleted from GitHub after the first deployment.
+      - name: Stage the secrets
+        env:
+          INTERVALS_API_KEY: ${{ secrets.INTERVALS_API_KEY }}
+          INTERVALS_ATHLETE_ID: ${{ secrets.INTERVALS_ATHLETE_ID }}
+          # GitHub refuses secret names that start with GITHUB_.
+          GITHUB_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
+          GITHUB_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+        run: |
+          names=$(flyctl secrets list -a "$APP" --json | jq -r '.[]? | .name // .Name')
+          staged=""
+          for name in INTERVALS_API_KEY INTERVALS_ATHLETE_ID GITHUB_CLIENT_ID GITHUB_CLIENT_SECRET; do
+            value=$(tr -d '[:space:]' <<<"${!name}")
+            if [ -n "$value" ]; then
+              staged+="$name=$value"$'\n'
+            elif ! grep -qx "$name" <<<"$names"; then
+              echo "::error::$name is set neither in GitHub nor on Fly"
+              exit 1
+            fi
+          done
+          if ! grep -qx JWT_SECRET <<<"$names"; then
+            staged+="JWT_SECRET=$(openssl rand -hex 32)"$'\n'
+          fi
+          if [ -n "$staged" ]; then
+            flyctl secrets import --stage -a "$APP" <<<"$staged"
+          fi
+
+      - name: Deploy a single machine
+        run: flyctl deploy --remote-only --ha=false -a "$APP"
+
+      - name: Check that /mcp answers and requires authentication
+        run: |
+          for _ in $(seq 12); do
+            code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "https://$APP.fly.dev/mcp" || true)
+            if [ "$code" = 401 ]; then
+              echo "https://$APP.fly.dev/mcp is up" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::expected 401 from /mcp, got $code"
+          exit 1

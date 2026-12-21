@@ -52,6 +52,18 @@ curl -i https://intervals-mcp-jb.fly.dev/mcp
 `--ha=false` évite la seconde machine que Fly crée par défaut. Le `curl` doit
 répondre `401` avec un en-tête `WWW-Authenticate`.
 
+### Variante sans ordinateur : GitHub Actions
+
+Remplace les étapes 3 et 4. Dans le dépôt GitHub, Settings > Secrets and
+variables > Actions, créer : `FLY_API_TOKEN` (jeton d'organisation Fly, de courte
+durée), `INTERVALS_API_KEY`, `INTERVALS_ATHLETE_ID`, `OAUTH_CLIENT_ID` et
+`OAUTH_CLIENT_SECRET` (GitHub refuse les noms commençant par `GITHUB_`).
+`JWT_SECRET` est généré au premier déploiement et n'existe que sur Fly.
+
+Puis Actions > Deploy to Fly.io > Run workflow. Une fois le déploiement réussi,
+supprimer ces secrets de GitHub et révoquer le jeton Fly. Pour redéployer, seul
+`FLY_API_TOKEN` est à remettre.
+
 ## 5. Ajouter le connecteur dans claude.ai
 
 1. Settings > Connectors > Add custom connector.
