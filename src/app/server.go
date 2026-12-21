@@ -6,15 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"time"
 
 	di "github.com/0xalexb/hjarta-di"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/0xalexb/intervals-icu-mcp/src/app/tools"
 )
-
-const sessionIdleTimeout = 30 * time.Minute
 
 var (
 	errAlreadyStarted      = errors.New("server already started")
@@ -66,7 +63,10 @@ func (s *Server) Handler() http.Handler {
 			return s.mcpServer
 		},
 		&mcp.StreamableHTTPOptions{
-			SessionTimeout: sessionIdleTimeout,
+			// No server-side session: tools are plain request/response, a restarted
+			// server must accept clients it does not remember, and no idle SSE
+			// stream may keep the machine awake.
+			Stateless: true,
 		},
 	)
 }

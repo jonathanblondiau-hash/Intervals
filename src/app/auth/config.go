@@ -80,6 +80,32 @@ func (u AllowedUsers) Contains(username string) bool {
 	return slices.Contains(u, strings.ToLower(username))
 }
 
+// RawAllowedRedirectURIs is the raw comma-separated flag value for the OAuth client
+// redirect URIs that may be registered, injected from main.go via DI.
+type RawAllowedRedirectURIs string
+
+// AllowedRedirectURIs is the exact-match list of OAuth client redirect URIs that may
+// be registered. An empty list accepts any valid URI.
+type AllowedRedirectURIs []string
+
+// NewAllowedRedirectURIs parses a RawAllowedRedirectURIs value.
+func NewAllowedRedirectURIs(raw RawAllowedRedirectURIs) AllowedRedirectURIs {
+	uris := AllowedRedirectURIs{}
+
+	for part := range strings.SplitSeq(string(raw), ",") {
+		if entry := strings.TrimSpace(part); entry != "" {
+			uris = append(uris, entry)
+		}
+	}
+
+	return uris
+}
+
+// Allows reports whether the given redirect URI may be used.
+func (a AllowedRedirectURIs) Allows(uri string) bool {
+	return len(a) == 0 || slices.Contains(a, uri)
+}
+
 // NewValidatedIssuer validates that the issuer string is a URL with an http or https
 // scheme and a non-empty host.
 func NewValidatedIssuer(raw RawIssuer) (Issuer, error) {

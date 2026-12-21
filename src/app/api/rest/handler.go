@@ -2,7 +2,6 @@
 package rest
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -10,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,9 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gofrs/uuid/v5"
 	"go.uber.org/fx"
-	"golang.org/x/crypto/hkdf"
 
 	"github.com/0xalexb/intervals-icu-mcp/src/app/auth"
 	"github.com/0xalexb/intervals-icu-mcp/src/app/clients/github"
@@ -34,13 +30,16 @@ const (
 	stateTTL           = 10 * time.Minute
 	stateNonceLength   = 16
 	authCodeLength     = 32
-	signedStateParts   = 2
+	refreshTokenIDLength = 16
 	githubAuthorizeURL = "https://github.com/login/oauth/authorize"
 
 	grantTypeAuthorizationCode = "authorization_code"
 	grantTypeRefreshToken      = "refresh_token"
 
 	scopeMCP = "mcp"
+
+	clientKeyPurpose  = "oauth-client-hmac"
+	refreshKeyPurpose = "oauth-refresh-hmac"
 
 	genericErrorDescription = "an error occurred during authorization"
 
@@ -57,6 +56,7 @@ var (
 	errRedirectURIHasFragment    = errors.New("redirect_uri must not contain a fragment")
 	errRedirectURINotLoopback    = errors.New("redirect_uri with http scheme is only allowed for loopback addresses")
 	errTooManyRedirectURIs       = errors.New("too many redirect_uris")
+	errRedirectURINotAllowed     = errors.New("redirect_uri is not allowed on this server")
 	errClientNameTooLong         = errors.New("client_name too long")
 	errUnsupportedGrantType = errors.New("unsupported grant_type")
 )
@@ -67,6 +67,7 @@ type HandlerParams struct {
 
 	Store                       *auth.Store
 	AllowedUsers                auth.AllowedUsers
+	AllowedRedirectURIs         auth.AllowedRedirectURIs
 	GitHubClientID              auth.GitHubClientID
 	GitHubClientSecret          auth.GitHubClientSecret
 	JWTSecret                   auth.JWTSecret
@@ -79,10 +80,13 @@ type HandlerParams struct {
 type Handler struct {
 	store          *auth.Store
 	allowedUsers   auth.AllowedUsers
+	redirectURIs   auth.AllowedRedirectURIs
 	ghClientID     auth.GitHubClientID
 	ghClientSecret auth.GitHubClientSecret
 	jwtSecret      auth.JWTSecret
 	stateKey       []byte
+	clientKey      []byte
+	refreshKey     []byte
 	issuer         auth.Issuer
 	metadata       *auth.AuthorizationServerMetadata
 	ghClient       *github.Client
@@ -95,13 +99,26 @@ func NewHandler(p HandlerParams) (*Handler, error) {
 		return nil, fmt.Errorf("deriving state HMAC key: %w", err)
 	}
 
+	clientKey, err := deriveKey([]byte(p.JWTSecret), clientKeyPurpose)
+	if err != nil {
+		return nil, fmt.Errorf("deriving client HMAC key: %w", err)
+	}
+
+	refreshKey, err := deriveKey([]byte(p.JWTSecret), refreshKeyPurpose)
+	if err != nil {
+		return nil, fmt.Errorf("deriving refresh token HMAC key: %w", err)
+	}
+
 	return &Handler{
 		store:          p.Store,
 		allowedUsers:   p.AllowedUsers,
+		redirectURIs:   p.AllowedRedirectURIs,
 		ghClientID:     p.GitHubClientID,
 		ghClientSecret: p.GitHubClientSecret,
 		jwtSecret:      p.JWTSecret,
 		stateKey:       stateKey,
+		clientKey:      clientKey,
+		refreshKey:     refreshKey,
 		issuer:         p.Issuer,
 		metadata:       p.AuthorizationServerMetadata,
 		ghClient:       p.GitHubClient,
@@ -110,15 +127,7 @@ func NewHandler(p HandlerParams) (*Handler, error) {
 
 // deriveStateKey derives a separate HMAC key for OAuth state signing using HKDF.
 func deriveStateKey(secret []byte) ([]byte, error) {
-	reader := hkdf.New(sha256.New, secret, nil, []byte("oauth-state-hmac"))
-
-	key := make([]byte, sha256.Size)
-
-	if _, err := io.ReadFull(reader, key); err != nil {
-		return nil, fmt.Errorf("reading HKDF output: %w", err)
-	}
-
-	return key, nil
+	return deriveKey(secret, "oauth-state-hmac")
 }
 
 // authorizeState holds the original OAuth authorize parameters, serialized into
@@ -166,7 +175,7 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := h.store.GetClient(authState.ClientID, time.Now())
+	client, err := h.getClient(authState.ClientID)
 	if err != nil {
 		writeOAuthError(w, "invalid_request", "unknown client_id", http.StatusBadRequest)
 
@@ -180,7 +189,7 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !slices.Contains(client.RedirectURIs, authState.RedirectURI) {
+	if !slices.Contains(client.RedirectURIs, authState.RedirectURI) || !h.redirectURIs.Allows(authState.RedirectURI) {
 		writeOAuthError(w, "invalid_request", "redirect_uri not registered for this client", http.StatusBadRequest)
 
 		return
@@ -448,7 +457,7 @@ func (h *Handler) resolveGitHubUser(
 		}
 	}
 
-	if len(h.allowedUsers) > 0 && !h.allowedUsers.Contains(ghUser.Login) {
+	if !h.userAllowed(ghUser.Login) {
 		return nil, &oauthValidationError{
 			"access_denied", "user not authorized", http.StatusForbidden,
 		}
@@ -488,7 +497,7 @@ func (h *Handler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	client, err := h.store.GetClient(authCode.ClientID, time.Now())
+	client, err := h.getClient(authCode.ClientID)
 	if err != nil {
 		writeOAuthError(w, "invalid_grant", "unknown client", http.StatusBadRequest)
 
@@ -585,33 +594,22 @@ func (h *Handler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 
 	now := time.Now()
 
-	newRefreshTokenValue, err := auth.IssueRefreshToken()
+	refreshTok, err := h.consumeRefreshToken(tokenValue, clientID, now)
+	if err != nil {
+		writeOAuthError(w, "invalid_grant", "refresh token is invalid or expired", http.StatusBadRequest)
+
+		return
+	}
+
+	newRefreshTokenValue, err := h.issueRefreshToken(clientID, refreshTok.Username, refreshTok.Scopes, now)
 	if err != nil {
 		writeOAuthError(w, "server_error", "internal error", http.StatusInternalServerError)
 
 		return
 	}
 
-	newRefreshToken := &auth.RefreshToken{
-		Token:     newRefreshTokenValue,
-		ExpiresAt: now.Add(refreshTokenTTL),
-	}
-
-	refreshTok, err := h.store.RotateRefreshToken(tokenValue, clientID, now, newRefreshToken)
-	if err != nil {
-		if errors.Is(err, auth.ErrMaxRefreshTokensReached) {
-			writeOAuthError(w, "server_error", "too many active refresh tokens", http.StatusServiceUnavailable)
-
-			return
-		}
-
-		writeOAuthError(w, "invalid_grant", "refresh token is invalid or expired", http.StatusBadRequest)
-
-		return
-	}
-
 	accessToken, err := auth.IssueAccessToken(
-		h.jwtSecret, h.issuer, accessTokenTTL, refreshTok.GitHubUsername, refreshTok.Scopes,
+		h.jwtSecret, h.issuer, accessTokenTTL, refreshTok.Username, refreshTok.Scopes,
 	)
 	if err != nil {
 		writeOAuthError(w, "server_error", "internal error", http.StatusInternalServerError)
@@ -637,7 +635,7 @@ func (h *Handler) validateRefreshTokenGrant(r *http.Request) (string, string, *o
 		}
 	}
 
-	client, err := h.store.GetClient(clientID, time.Now())
+	client, err := h.getClient(clientID)
 	if err != nil {
 		return "", "", &oauthValidationError{
 			"invalid_grant", "unknown client", http.StatusBadRequest,
@@ -666,21 +664,9 @@ func (h *Handler) issueTokenPair(
 	var refreshToken string
 
 	if slices.Contains(grantTypes, grantTypeRefreshToken) {
-		refreshToken, err = auth.IssueRefreshToken()
+		refreshToken, err = h.issueRefreshToken(clientID, username, scopes, time.Now())
 		if err != nil {
 			writeOAuthError(w, "server_error", "internal error", http.StatusInternalServerError)
-
-			return
-		}
-
-		if err = h.store.SaveRefreshToken(&auth.RefreshToken{
-			Token:         refreshToken,
-			ClientID:      clientID,
-			GitHubUsername: username,
-			Scopes:        scopes,
-			ExpiresAt:     time.Now().Add(refreshTokenTTL),
-		}); err != nil {
-			writeOAuthError(w, "server_error", "too many active refresh tokens", http.StatusServiceUnavailable)
 
 			return
 		}
@@ -702,6 +688,8 @@ type registrationResponse struct {
 	RedirectURIs []string `json:"redirect_uris"`
 	ClientName   string   `json:"client_name,omitempty"`
 	GrantTypes   []string `json:"grant_types"`
+	// Clients are public (PKCE, no secret). RFC 7591 assumes client_secret_basic when absent.
+	TokenEndpointAuthMethod string `json:"token_endpoint_auth_method"`
 }
 
 // HandleRegister handles POST /oauth/register for dynamic client registration per RFC 7591.
@@ -720,32 +708,32 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientID, err := uuid.NewV4()
+	for _, uri := range req.RedirectURIs {
+		if !h.redirectURIs.Allows(uri) {
+			writeOAuthError(w, "invalid_redirect_uri", errRedirectURINotAllowed.Error(), http.StatusBadRequest)
+
+			return
+		}
+	}
+
+	clientID, err := signValue(h.clientKey, registeredClient{
+		RedirectURIs: req.RedirectURIs,
+		ClientName:   req.ClientName,
+		GrantTypes:   grantTypes,
+		CreatedAt:    time.Now().Unix(),
+	})
 	if err != nil {
 		writeOAuthError(w, "server_error", "internal error", http.StatusInternalServerError)
 
 		return
 	}
 
-	client := &auth.RegisteredClient{
-		ClientID:     clientID.String(),
-		RedirectURIs: req.RedirectURIs,
-		ClientName:   req.ClientName,
-		GrantTypes:   grantTypes,
-		CreatedAt:    time.Now(),
-	}
-
-	if err = h.store.SaveClient(client); err != nil {
-		writeOAuthError(w, "server_error", "too many registered clients", http.StatusServiceUnavailable)
-
-		return
-	}
-
 	resp := registrationResponse{
-		ClientID:     client.ClientID,
-		RedirectURIs: client.RedirectURIs,
-		ClientName:   client.ClientName,
-		GrantTypes:   client.GrantTypes,
+		ClientID:                clientID,
+		RedirectURIs:            req.RedirectURIs,
+		ClientName:              req.ClientName,
+		GrantTypes:              grantTypes,
+		TokenEndpointAuthMethod: "none",
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -853,51 +841,13 @@ func validateGrantTypes(grantTypes []string) ([]string, error) {
 // signState creates an HMAC-SHA256 signed state string from the authorize parameters.
 // Format: base64url(json) + "." + base64url(hmac).
 func (h *Handler) signState(authState authorizeState) (string, error) {
-	data, err := json.Marshal(authState)
-	if err != nil {
-		return "", fmt.Errorf("marshaling state: %w", err)
-	}
-
-	payload := base64.RawURLEncoding.EncodeToString(data)
-
-	mac := hmac.New(sha256.New, h.stateKey)
-	mac.Write([]byte(payload))
-	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-
-	return payload + "." + sig, nil
+	return signValue(h.stateKey, authState)
 }
 
 // verifyState validates the HMAC signature and unmarshals the authorize state.
 func (h *Handler) verifyState(signed string) (authorizeState, error) {
-	parts := strings.SplitN(signed, ".", signedStateParts)
-
-	if len(parts) != signedStateParts {
-		return authorizeState{}, errInvalidState
-	}
-
-	payload := parts[0]
-	sigEncoded := parts[1]
-
-	mac := hmac.New(sha256.New, h.stateKey)
-	mac.Write([]byte(payload))
-	expectedSig := mac.Sum(nil)
-
-	actualSig, err := base64.RawURLEncoding.DecodeString(sigEncoded)
-	if err != nil {
-		return authorizeState{}, fmt.Errorf("%w: %w", errInvalidState, err)
-	}
-
-	if !hmac.Equal(expectedSig, actualSig) {
-		return authorizeState{}, errInvalidState
-	}
-
-	data, err := base64.RawURLEncoding.DecodeString(payload)
-	if err != nil {
-		return authorizeState{}, fmt.Errorf("%w: %w", errInvalidState, err)
-	}
-
 	var authState authorizeState
-	if err := json.Unmarshal(data, &authState); err != nil {
+	if err := openValue(h.stateKey, signed, &authState); err != nil {
 		return authorizeState{}, fmt.Errorf("%w: %w", errInvalidState, err)
 	}
 

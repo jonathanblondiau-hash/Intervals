@@ -8,21 +8,13 @@ import (
 
 const (
 	cleanupInterval  = 5 * time.Minute
-	maxClients       = 1000
 	maxAuthCodes     = 10000
-	maxRefreshTokens = 10000
-	clientTTL        = 30 * 24 * time.Hour
 )
 
 var (
 	errAuthCodeNotFound      = errors.New("authorization code not found")
 	errAuthCodeExpired       = errors.New("authorization code has expired")
-	errRefreshTokenNotFound = errors.New("refresh token not found")
-	errClientNotFound        = errors.New("client not found")
-	errMaxClientsReached     = errors.New("maximum number of registered clients reached")
 	errMaxAuthCodesReached   = errors.New("maximum number of authorization codes reached")
-	// ErrMaxRefreshTokensReached is returned when the refresh token cap is reached.
-	ErrMaxRefreshTokensReached = errors.New("maximum number of refresh tokens reached")
 )
 
 // Code represents an OAuth 2.1 authorization code stored in memory.
@@ -37,31 +29,14 @@ type Code struct {
 	ExpiresAt           time.Time
 }
 
-// RefreshToken represents an OAuth 2.1 refresh token stored in memory.
-type RefreshToken struct {
-	Token          string
-	ClientID       string
-	GitHubUsername  string
-	Scopes         []string
-	ExpiresAt      time.Time
-}
-
-// RegisteredClient represents a dynamically registered OAuth client.
-type RegisteredClient struct {
-	ClientID     string
-	RedirectURIs []string
-	ClientName   string
-	GrantTypes   []string
-	CreatedAt    time.Time
-}
-
-// Store is a thread-safe in-memory store for OAuth entities.
-// It runs a periodic cleanup goroutine to evict expired auth codes, refresh tokens, and clients.
+// Store is a thread-safe in-memory store for short-lived OAuth state: pending
+// authorization codes and the IDs of refresh tokens already rotated.
+// Registered clients and refresh tokens are not kept here: they are signed,
+// self-contained values, so they survive a restart of the server.
 type Store struct {
 	mu            sync.RWMutex
 	authCodes     map[string]*Code
-	refreshTokens map[string]*RefreshToken
-	clients       map[string]*RegisteredClient
+	usedRefresh   map[string]time.Time
 	stopCleanup   chan struct{}
 	stopOnce      sync.Once
 }
@@ -70,13 +45,12 @@ type Store struct {
 func NewStore() *Store {
 	return &Store{
 		authCodes:     make(map[string]*Code),
-		refreshTokens: make(map[string]*RefreshToken),
-		clients:       make(map[string]*RegisteredClient),
+		usedRefresh:   make(map[string]time.Time),
 		stopCleanup:   make(chan struct{}),
 	}
 }
 
-// StartCleanup begins periodic eviction of expired auth codes and refresh tokens.
+// StartCleanup begins periodic eviction of expired entries.
 func (s *Store) StartCleanup() {
 	go func() {
 		ticker := time.NewTicker(cleanupInterval)
@@ -100,7 +74,7 @@ func (s *Store) StopCleanup() {
 	})
 }
 
-// evictExpired removes all expired auth codes, refresh tokens, and clients.
+// evictExpired removes all expired auth codes and used refresh token IDs.
 func (s *Store) evictExpired(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -117,15 +91,9 @@ func (s *Store) evictExpiredLocked(now time.Time) {
 		}
 	}
 
-	for key, rt := range s.refreshTokens {
-		if now.After(rt.ExpiresAt) {
-			delete(s.refreshTokens, key)
-		}
-	}
-
-	for key, client := range s.clients {
-		if now.After(client.CreatedAt.Add(clientTTL)) {
-			delete(s.clients, key)
+	for id, expiresAt := range s.usedRefresh {
+		if now.After(expiresAt) {
+			delete(s.usedRefresh, id)
 		}
 	}
 }
@@ -213,148 +181,20 @@ func (s *Store) ValidateAndConsumeAuthCode(
 	return &cp, nil
 }
 
-// SaveRefreshToken stores a refresh token. Returns an error if the maximum number
-// of refresh tokens has been reached. When the cap is hit, expired tokens
-// are evicted first before rejecting the request.
-func (s *Store) SaveRefreshToken(token *RefreshToken) error {
+// MarkRefreshTokenUsed records that a refresh token was rotated. It returns false
+// if the token had already been used. The record is lost on restart; until then,
+// a rotated token cannot be replayed.
+func (s *Store) MarkRefreshTokenUsed(id string, expiresAt time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(s.refreshTokens) >= maxRefreshTokens {
-		s.evictExpiredLocked(time.Now())
+	if _, used := s.usedRefresh[id]; used {
+		return false
 	}
 
-	if len(s.refreshTokens) >= maxRefreshTokens {
-		return ErrMaxRefreshTokensReached
-	}
+	s.usedRefresh[id] = expiresAt
 
-	s.refreshTokens[token.Token] = token
-
-	return nil
-}
-
-// ConsumeRefreshToken retrieves and deletes a refresh token (rotation).
-// The caller is responsible for saving a new refresh token after consuming the old one.
-// Returns an error if the token is not found, belongs to a different client, or has expired.
-// The clientID check happens before deletion to prevent an attacker from revoking
-// another client's refresh token by presenting it with a mismatched client_id.
-func (s *Store) ConsumeRefreshToken(token, clientID string, now time.Time) (*RefreshToken, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	rt, ok := s.refreshTokens[token]
-	if !ok {
-		return nil, errRefreshTokenNotFound
-	}
-
-	if rt.ClientID != clientID {
-		return nil, errRefreshTokenNotFound
-	}
-
-	delete(s.refreshTokens, token)
-
-	if now.After(rt.ExpiresAt) {
-		return nil, errRefreshTokenNotFound
-	}
-
-	return rt, nil
-}
-
-// RotateRefreshToken atomically consumes the old refresh token and saves a new one.
-// This prevents the window where the old token is consumed but the new one fails to save
-// due to token cap limits. If the new token cannot be saved, the old token remains valid.
-func (s *Store) RotateRefreshToken(
-	oldToken, clientID string, now time.Time, newToken *RefreshToken,
-) (*RefreshToken, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	rt, ok := s.refreshTokens[oldToken]
-	if !ok {
-		return nil, errRefreshTokenNotFound
-	}
-
-	if rt.ClientID != clientID {
-		return nil, errRefreshTokenNotFound
-	}
-
-	if now.After(rt.ExpiresAt) {
-		delete(s.refreshTokens, oldToken)
-
-		return nil, errRefreshTokenNotFound
-	}
-
-	// Delete the old token first to free a slot, then check the cap for the new one.
-	delete(s.refreshTokens, oldToken)
-
-	// The old token's slot is now free, so we only need to check if we're still at cap
-	// (which can happen if other tokens filled the store concurrently).
-	if len(s.refreshTokens) >= maxRefreshTokens {
-		s.evictExpiredLocked(now)
-	}
-
-	if len(s.refreshTokens) >= maxRefreshTokens {
-		// Restore the old token so the user doesn't lose their session.
-		s.refreshTokens[oldToken] = rt
-
-		return nil, ErrMaxRefreshTokensReached
-	}
-
-	// Carry over identity fields from the old token.
-	newToken.ClientID = rt.ClientID
-	newToken.GitHubUsername = rt.GitHubUsername
-	newToken.Scopes = cloneStrings(rt.Scopes)
-
-	s.refreshTokens[newToken.Token] = newToken
-
-	return rt, nil
-}
-
-// SaveClient stores a registered client. Returns an error if the maximum number
-// of registered clients has been reached. When the cap is hit, expired clients
-// are evicted first before rejecting the request.
-func (s *Store) SaveClient(client *RegisteredClient) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if len(s.clients) >= maxClients {
-		s.evictExpiredLocked(time.Now())
-	}
-
-	if len(s.clients) >= maxClients {
-		return errMaxClientsReached
-	}
-
-	cp := *client
-	cp.RedirectURIs = cloneStrings(client.RedirectURIs)
-	cp.GrantTypes = cloneStrings(client.GrantTypes)
-
-	s.clients[cp.ClientID] = &cp
-
-	return nil
-}
-
-// GetClient retrieves a registered client by its client ID.
-// Returns a deep copy to prevent callers from mutating store data.
-// Returns an error if the client is not found or has expired.
-func (s *Store) GetClient(clientID string, now time.Time) (*RegisteredClient, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	client, ok := s.clients[clientID]
-	if !ok {
-		return nil, errClientNotFound
-	}
-
-	if now.After(client.CreatedAt.Add(clientTTL)) {
-		return nil, errClientNotFound
-	}
-
-	cp := *client
-	cp.RedirectURIs = cloneStrings(client.RedirectURIs)
-	cp.GrantTypes = cloneStrings(client.GrantTypes)
-
-	return &cp, nil
+	return true
 }
 
 func cloneStrings(src []string) []string {

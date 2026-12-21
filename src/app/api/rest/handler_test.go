@@ -37,6 +37,8 @@ func newTestHandler(ghTokenURL, ghUserURL string) *Handler {
 		ghClientSecret: testGHSecret,
 		jwtSecret:      testJWTSecret,
 		stateKey:       stateKey,
+		clientKey:      mustDeriveKey(clientKeyPurpose),
+		refreshKey:     mustDeriveKey(refreshKeyPurpose),
 		issuer:         testIssuer,
 		metadata:       auth.NewAuthorizationServerMetadata(testIssuer),
 		ghClient:       github.NewTestClient(ghTokenURL, ghUserURL),
@@ -56,18 +58,47 @@ func computeS256Challenge(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(h[:])
 }
 
-func saveTestClient(t *testing.T, store *auth.Store, clientID string, grantTypes []string) {
+// testClientID returns the client_id of a client registered on any test handler.
+func testClientID(name string) string {
+	grants := []string{"authorization_code", "refresh_token"}
+
+	switch name {
+	case "auth-only-client":
+		grants = grants[:1]
+	case "refresh-only-client", "refresh-only":
+		grants = grants[1:]
+	}
+
+	clientID, err := signValue(mustDeriveKey(clientKeyPurpose), registeredClient{
+		RedirectURIs: []string{"https://client.example.com/callback"},
+		ClientName:   name,
+		GrantTypes:   grants,
+	})
+	if err != nil {
+		panic("signing test client: " + err.Error())
+	}
+
+	return clientID
+}
+
+func signTestRefreshToken(t *testing.T, h *Handler, clientID, username string, expiresAt time.Time) string {
 	t.Helper()
 
-	if err := store.SaveClient(&auth.RegisteredClient{
-		ClientID:     clientID,
-		RedirectURIs: []string{"https://client.example.com/callback"},
-		ClientName:   "Test Client",
-		GrantTypes:   grantTypes,
-		CreatedAt:    time.Now(),
-	}); err != nil {
-		t.Fatalf("saving test client: %v", err)
+	token, err := h.issueRefreshToken(clientID, username, []string{"mcp"}, expiresAt.Add(-refreshTokenTTL))
+	if err != nil {
+		t.Fatalf("issuing refresh token: %v", err)
 	}
+
+	return token
+}
+
+func mustDeriveKey(purpose string) []byte {
+	key, err := deriveKey([]byte(testJWTSecret), purpose)
+	if err != nil {
+		panic("deriving test key: " + err.Error())
+	}
+
+	return key
 }
 
 func TestHandleAuthServerMetadata(t *testing.T) {
@@ -111,11 +142,10 @@ func TestHandleAuthorize_ValidRequest(t *testing.T) {
 
 	h := newTestHandler("", "")
 
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code"})
 
 	params := url.Values{
 		"response_type":         {"code"},
-		"client_id":             {"my-client"},
+		"client_id":             {testClientID("my-client")},
 		"redirect_uri":          {"https://client.example.com/callback"},
 		"code_challenge":        {"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"},
 		"code_challenge_method": {"S256"},
@@ -182,11 +212,10 @@ func TestHandleAuthorize_RedirectURIMismatch(t *testing.T) {
 
 	h := newTestHandler("", "")
 
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code"})
 
 	params := url.Values{
 		"response_type":         {"code"},
-		"client_id":             {"my-client"},
+		"client_id":             {testClientID("my-client")},
 		"redirect_uri":          {"https://evil.example.com/steal"},
 		"code_challenge":        {"challenge"},
 		"code_challenge_method": {"S256"},
@@ -210,7 +239,7 @@ func TestHandleAuthorize_MissingResponseType(t *testing.T) {
 	h := newTestHandler("", "")
 
 	params := url.Values{
-		"client_id":             {"my-client"},
+		"client_id":             {testClientID("my-client")},
 		"redirect_uri":          {"https://client.example.com/callback"},
 		"code_challenge":        {"challenge"},
 		"code_challenge_method": {"S256"},
@@ -259,7 +288,7 @@ func TestHandleAuthorize_MissingCodeChallenge(t *testing.T) {
 
 	params := url.Values{
 		"response_type":         {"code"},
-		"client_id":             {"my-client"},
+		"client_id":             {testClientID("my-client")},
 		"redirect_uri":          {"https://client.example.com/callback"},
 		"code_challenge_method": {"S256"},
 	}
@@ -283,7 +312,7 @@ func TestHandleAuthorize_WrongCodeChallengeMethod(t *testing.T) {
 
 	params := url.Values{
 		"response_type":         {"code"},
-		"client_id":             {"my-client"},
+		"client_id":             {testClientID("my-client")},
 		"redirect_uri":          {"https://client.example.com/callback"},
 		"code_challenge":        {"challenge"},
 		"code_challenge_method": {"plain"},
@@ -319,7 +348,7 @@ func TestHandleCallback_SuccessWithAllowList(t *testing.T) {
 	h := newTestHandler(ghTokenSrv.URL, ghUserSrv.URL)
 
 	as := authorizeState{
-		ClientID:            "my-client",
+		ClientID:            testClientID("my-client"),
 		RedirectURI:         "https://client.example.com/callback",
 		CodeChallenge:       "test-challenge",
 		CodeChallengeMethod: "S256",
@@ -395,7 +424,7 @@ func TestHandleCallback_UserNotAllowed(t *testing.T) {
 	h := newTestHandler(ghTokenSrv.URL, ghUserSrv.URL)
 
 	as := authorizeState{
-		ClientID:    "my-client",
+		ClientID:    testClientID("my-client"),
 		RedirectURI: "https://client.example.com/callback",
 		Nonce:       "nonce",
 		CreatedAt:   time.Now().Unix(),
@@ -450,7 +479,7 @@ func TestHandleCallback_EmptyAllowList(t *testing.T) {
 	h := newTestHandlerNoAllowList(ghTokenSrv.URL, ghUserSrv.URL)
 
 	as := authorizeState{
-		ClientID:    "my-client",
+		ClientID:    testClientID("my-client"),
 		RedirectURI: "https://client.example.com/callback",
 		Nonce:       "nonce",
 		CreatedAt:   time.Now().Unix(),
@@ -562,7 +591,7 @@ func TestHandleCallback_GitHubErrorWithValidState(t *testing.T) {
 	h := newTestHandler("", "")
 
 	as := authorizeState{
-		ClientID:      "my-client",
+		ClientID:      testClientID("my-client"),
 		RedirectURI:   "https://client.example.com/callback",
 		OriginalState: "client-state-123",
 		Nonce:         "nonce",
@@ -677,7 +706,7 @@ func TestHandleCallback_GitHubErrorWithValidStateUnknownCode(t *testing.T) {
 	h := newTestHandler("", "")
 
 	as := authorizeState{
-		ClientID:      "my-client",
+		ClientID:      testClientID("my-client"),
 		RedirectURI:   "https://client.example.com/callback",
 		OriginalState: "client-state-456",
 		Nonce:         "nonce",
@@ -795,14 +824,13 @@ func TestHandleToken_AuthorizationCodeGrant(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code", "refresh_token"})
 
 	codeVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 	codeChallenge := computeS256Challenge(codeVerifier)
 
 	if err := h.store.SaveAuthCode(&auth.Code{
 		Code:                "test-auth-code",
-		ClientID:            "my-client",
+		ClientID:            testClientID("my-client"),
 		RedirectURI:         "https://client.example.com/callback",
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: "S256",
@@ -817,7 +845,7 @@ func TestHandleToken_AuthorizationCodeGrant(t *testing.T) {
 		"grant_type":    {"authorization_code"},
 		"code":          {"test-auth-code"},
 		"code_verifier": {codeVerifier},
-		"client_id":     {"my-client"},
+		"client_id":     {testClientID("my-client")},
 		"redirect_uri":  {"https://client.example.com/callback"},
 	}
 
@@ -877,7 +905,7 @@ func TestHandleToken_AuthorizationCodeGrant_WrongVerifier(t *testing.T) {
 
 	if err := h.store.SaveAuthCode(&auth.Code{
 		Code:                "test-code",
-		ClientID:            "my-client",
+		ClientID:            testClientID("my-client"),
 		RedirectURI:         "https://client.example.com/callback",
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: "S256",
@@ -892,7 +920,7 @@ func TestHandleToken_AuthorizationCodeGrant_WrongVerifier(t *testing.T) {
 		"grant_type":    {"authorization_code"},
 		"code":          {"test-code"},
 		"code_verifier": {"wrong-verifier"},
-		"client_id":     {"my-client"},
+		"client_id":     {testClientID("my-client")},
 		"redirect_uri":  {"https://client.example.com/callback"},
 	}
 
@@ -916,7 +944,7 @@ func TestHandleToken_AuthorizationCodeGrant_ExpiredCode(t *testing.T) {
 
 	if err := h.store.SaveAuthCode(&auth.Code{
 		Code:                "expired-code",
-		ClientID:            "my-client",
+		ClientID:            testClientID("my-client"),
 		CodeChallenge:       "challenge",
 		CodeChallengeMethod: "S256",
 		GitHubUsername:      "alice",
@@ -930,7 +958,7 @@ func TestHandleToken_AuthorizationCodeGrant_ExpiredCode(t *testing.T) {
 		"grant_type":    {"authorization_code"},
 		"code":          {"expired-code"},
 		"code_verifier": {"verifier"},
-		"client_id":     {"my-client"},
+		"client_id":     {testClientID("my-client")},
 		"redirect_uri":  {"https://example.com/callback"},
 	}
 
@@ -951,14 +979,13 @@ func TestHandleToken_AuthorizationCodeGrant_CodeReuse(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code", "refresh_token"})
 
 	codeVerifier := "my-verifier"
 	codeChallenge := computeS256Challenge(codeVerifier)
 
 	if err := h.store.SaveAuthCode(&auth.Code{
 		Code:                "one-time-code",
-		ClientID:            "my-client",
+		ClientID:            testClientID("my-client"),
 		RedirectURI:         "https://client.example.com/callback",
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: "S256",
@@ -973,7 +1000,7 @@ func TestHandleToken_AuthorizationCodeGrant_CodeReuse(t *testing.T) {
 		"grant_type":    {"authorization_code"},
 		"code":          {"one-time-code"},
 		"code_verifier": {codeVerifier},
-		"client_id":     {"my-client"},
+		"client_id":     {testClientID("my-client")},
 		"redirect_uri":  {"https://client.example.com/callback"},
 	}
 
@@ -1008,7 +1035,7 @@ func TestHandleToken_AuthorizationCodeGrant_ClientIDMismatch(t *testing.T) {
 
 	if err := h.store.SaveAuthCode(&auth.Code{
 		Code:                "test-code",
-		ClientID:            "original-client",
+		ClientID:            testClientID("original-client"),
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: "S256",
 		GitHubUsername:      "alice",
@@ -1022,7 +1049,7 @@ func TestHandleToken_AuthorizationCodeGrant_ClientIDMismatch(t *testing.T) {
 		"grant_type":    {"authorization_code"},
 		"code":          {"test-code"},
 		"code_verifier": {codeVerifier},
-		"client_id":     {"different-client"},
+		"client_id":     {testClientID("different-client")},
 		"redirect_uri":  {"https://example.com/callback"},
 	}
 
@@ -1043,14 +1070,13 @@ func TestHandleToken_AuthorizationCodeGrant_WrongVerifierDoesNotConsumeCode(t *t
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code", "refresh_token"})
 
 	codeVerifier := "correct-verifier"
 	codeChallenge := computeS256Challenge(codeVerifier)
 
 	if err := h.store.SaveAuthCode(&auth.Code{
 		Code:                "resilient-code",
-		ClientID:            "my-client",
+		ClientID:            testClientID("my-client"),
 		RedirectURI:         "https://client.example.com/callback",
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: "S256",
@@ -1066,7 +1092,7 @@ func TestHandleToken_AuthorizationCodeGrant_WrongVerifierDoesNotConsumeCode(t *t
 		"grant_type":    {"authorization_code"},
 		"code":          {"resilient-code"},
 		"code_verifier": {"wrong-verifier"},
-		"client_id":     {"my-client"},
+		"client_id":     {testClientID("my-client")},
 		"redirect_uri":  {"https://client.example.com/callback"},
 	}
 
@@ -1087,7 +1113,7 @@ func TestHandleToken_AuthorizationCodeGrant_WrongVerifierDoesNotConsumeCode(t *t
 		"grant_type":    {"authorization_code"},
 		"code":          {"resilient-code"},
 		"code_verifier": {codeVerifier},
-		"client_id":     {"my-client"},
+		"client_id":     {testClientID("my-client")},
 		"redirect_uri":  {"https://client.example.com/callback"},
 	}
 
@@ -1106,22 +1132,13 @@ func TestHandleToken_RefreshTokenGrant(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code", "refresh_token"})
 
-	if err := h.store.SaveRefreshToken(&auth.RefreshToken{
-		Token:          "test-refresh-token",
-		ClientID:       "my-client",
-		GitHubUsername: "alice",
-		Scopes:         []string{"mcp"},
-		ExpiresAt:      time.Now().Add(30 * 24 * time.Hour),
-	}); err != nil {
-		t.Fatalf("saving refresh token: %v", err)
-	}
+	storedRefresh := signTestRefreshToken(t, h, testClientID("my-client"), "alice", time.Now().Add(30 * 24 * time.Hour))
 
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {"test-refresh-token"},
-		"client_id":     {"my-client"},
+		"refresh_token": {storedRefresh},
+		"client_id":     {testClientID("my-client")},
 	}
 
 	rec := httptest.NewRecorder()
@@ -1156,22 +1173,13 @@ func TestHandleToken_RefreshTokenGrant_TokenRotation(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code", "refresh_token"})
 
-	if err := h.store.SaveRefreshToken(&auth.RefreshToken{
-		Token:          "original-rt",
-		ClientID:       "my-client",
-		GitHubUsername: "alice",
-		Scopes:         []string{"mcp"},
-		ExpiresAt:      time.Now().Add(30 * 24 * time.Hour),
-	}); err != nil {
-		t.Fatalf("saving refresh token: %v", err)
-	}
+	storedRefresh := signTestRefreshToken(t, h, testClientID("my-client"), "alice", time.Now().Add(30 * 24 * time.Hour))
 
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {"original-rt"},
-		"client_id":     {"my-client"},
+		"refresh_token": {storedRefresh},
+		"client_id":     {testClientID("my-client")},
 	}
 
 	rec1 := httptest.NewRecorder()
@@ -1186,8 +1194,8 @@ func TestHandleToken_RefreshTokenGrant_TokenRotation(t *testing.T) {
 
 	form2 := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {"original-rt"},
-		"client_id":     {"my-client"},
+		"refresh_token": {storedRefresh},
+		"client_id":     {testClientID("my-client")},
 	}
 
 	rec2 := httptest.NewRecorder()
@@ -1205,22 +1213,13 @@ func TestHandleToken_RefreshTokenGrant_ExpiredToken(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code", "refresh_token"})
 
-	if err := h.store.SaveRefreshToken(&auth.RefreshToken{
-		Token:          "expired-rt",
-		ClientID:       "my-client",
-		GitHubUsername: "alice",
-		Scopes:         []string{"mcp"},
-		ExpiresAt:      time.Now().Add(-1 * time.Hour),
-	}); err != nil {
-		t.Fatalf("saving refresh token: %v", err)
-	}
+	storedRefresh := signTestRefreshToken(t, h, testClientID("my-client"), "alice", time.Now().Add(-1 * time.Hour))
 
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {"expired-rt"},
-		"client_id":     {"my-client"},
+		"refresh_token": {storedRefresh},
+		"client_id":     {testClientID("my-client")},
 	}
 
 	rec := httptest.NewRecorder()
@@ -1296,9 +1295,9 @@ func TestHandleRegister_Success(t *testing.T) {
 		t.Fatalf("expected default grant_types [authorization_code], got %v", resp.GrantTypes)
 	}
 
-	client, err := h.store.GetClient(resp.ClientID, time.Now())
+	client, err := newTestHandler("", "").getClient(resp.ClientID)
 	if err != nil {
-		t.Fatalf("client not found in store: %v", err)
+		t.Fatalf("client_id not recognized by another server instance: %v", err)
 	}
 
 	if client.ClientName != "Test App" {
@@ -1493,22 +1492,13 @@ func TestHandleToken_RefreshTokenGrant_ClientWithoutRefreshGrant(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "auth-only-client", []string{"authorization_code"})
 
-	if err := h.store.SaveRefreshToken(&auth.RefreshToken{
-		Token:          "some-refresh-token",
-		ClientID:       "auth-only-client",
-		GitHubUsername: "alice",
-		Scopes:         []string{"mcp"},
-		ExpiresAt:      time.Now().Add(30 * 24 * time.Hour),
-	}); err != nil {
-		t.Fatalf("saving refresh token: %v", err)
-	}
+	storedRefresh := signTestRefreshToken(t, h, testClientID("auth-only-client"), "alice", time.Now().Add(30 * 24 * time.Hour))
 
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {"some-refresh-token"},
-		"client_id":     {"auth-only-client"},
+		"refresh_token": {storedRefresh},
+		"client_id":     {testClientID("auth-only-client")},
 	}
 
 	rec := httptest.NewRecorder()
@@ -1528,14 +1518,13 @@ func TestHandleToken_AuthorizationCodeGrant_NoRefreshTokenWhenNotRegistered(t *t
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "auth-only-client", []string{"authorization_code"})
 
 	codeVerifier := "verifier-for-no-refresh"
 	codeChallenge := computeS256Challenge(codeVerifier)
 
 	if err := h.store.SaveAuthCode(&auth.Code{
 		Code:                "code-no-refresh",
-		ClientID:            "auth-only-client",
+		ClientID:            testClientID("auth-only-client"),
 		RedirectURI:         "https://client.example.com/callback",
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: "S256",
@@ -1550,7 +1539,7 @@ func TestHandleToken_AuthorizationCodeGrant_NoRefreshTokenWhenNotRegistered(t *t
 		"grant_type":    {"authorization_code"},
 		"code":          {"code-no-refresh"},
 		"code_verifier": {codeVerifier},
-		"client_id":     {"auth-only-client"},
+		"client_id":     {testClientID("auth-only-client")},
 		"redirect_uri":  {"https://client.example.com/callback"},
 	}
 
@@ -2054,11 +2043,10 @@ func TestHandleAuthorize_ClientWithoutAuthCodeGrant(t *testing.T) {
 
 	h := newTestHandler("", "")
 
-	saveTestClient(t, h.store, "refresh-only-client", []string{"refresh_token"})
 
 	params := url.Values{
 		"response_type":         {"code"},
-		"client_id":             {"refresh-only-client"},
+		"client_id":             {testClientID("refresh-only-client")},
 		"redirect_uri":          {"https://client.example.com/callback"},
 		"code_challenge":        {"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"},
 		"code_challenge_method": {"S256"},
@@ -2082,7 +2070,6 @@ func TestHandleToken_AuthorizationCodeGrant_ClientWithoutAuthCodeGrant(t *testin
 	h := newTestHandler("", "")
 
 	// Register client with only refresh_token grant.
-	saveTestClient(t, h.store, "refresh-only", []string{"refresh_token"})
 
 	codeVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 	codeChallenge := computeS256Challenge(codeVerifier)
@@ -2090,7 +2077,7 @@ func TestHandleToken_AuthorizationCodeGrant_ClientWithoutAuthCodeGrant(t *testin
 	// Manually save an auth code for this client (bypasses HandleAuthorize check).
 	if err := h.store.SaveAuthCode(&auth.Code{
 		Code:                "code-for-refresh-only",
-		ClientID:            "refresh-only",
+		ClientID:            testClientID("refresh-only"),
 		RedirectURI:         "https://client.example.com/callback",
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: "S256",
@@ -2105,7 +2092,7 @@ func TestHandleToken_AuthorizationCodeGrant_ClientWithoutAuthCodeGrant(t *testin
 		"grant_type":    {"authorization_code"},
 		"code":          {"code-for-refresh-only"},
 		"code_verifier": {codeVerifier},
-		"client_id":     {"refresh-only"},
+		"client_id":     {testClientID("refresh-only")},
 		"redirect_uri":  {"https://client.example.com/callback"},
 	}
 
@@ -2127,11 +2114,10 @@ func TestHandleAuthorize_InvalidScope(t *testing.T) {
 
 	h := newTestHandler("", "")
 
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code"})
 
 	params := url.Values{
 		"response_type":         {"code"},
-		"client_id":             {"my-client"},
+		"client_id":             {testClientID("my-client")},
 		"redirect_uri":          {"https://client.example.com/callback"},
 		"code_challenge":        {"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"},
 		"code_challenge_method": {"S256"},
@@ -2205,7 +2191,7 @@ func TestHandleToken_AuthorizationCodeGrant_MissingRedirectURI(t *testing.T) {
 		"grant_type":    {"authorization_code"},
 		"code":          {"test-code"},
 		"code_verifier": {"verifier"},
-		"client_id":     {"my-client"},
+		"client_id":     {testClientID("my-client")},
 	}
 
 	rec := httptest.NewRecorder()
@@ -2225,14 +2211,13 @@ func TestHandleToken_AuthorizationCodeGrant_RedirectURIMismatch(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "my-client", []string{"authorization_code"})
 
 	codeVerifier := "redirect-mismatch-verifier"
 	codeChallenge := computeS256Challenge(codeVerifier)
 
 	if err := h.store.SaveAuthCode(&auth.Code{
 		Code:                "redirect-mismatch-code",
-		ClientID:            "my-client",
+		ClientID:            testClientID("my-client"),
 		RedirectURI:         "https://client.example.com/callback",
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: "S256",
@@ -2247,7 +2232,7 @@ func TestHandleToken_AuthorizationCodeGrant_RedirectURIMismatch(t *testing.T) {
 		"grant_type":    {"authorization_code"},
 		"code":          {"redirect-mismatch-code"},
 		"code_verifier": {codeVerifier},
-		"client_id":     {"my-client"},
+		"client_id":     {testClientID("my-client")},
 		"redirect_uri":  {"https://evil.example.com/steal"},
 	}
 
@@ -2291,23 +2276,13 @@ func TestHandleToken_RefreshTokenGrant_ClientIDMismatch(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHandler("", "")
-	saveTestClient(t, h.store, "client-a", []string{"authorization_code", "refresh_token"})
-	saveTestClient(t, h.store, "client-b", []string{"authorization_code", "refresh_token"})
 
-	if err := h.store.SaveRefreshToken(&auth.RefreshToken{
-		Token:          "rt-for-client-a",
-		ClientID:       "client-a",
-		GitHubUsername: "alice",
-		Scopes:         []string{"mcp"},
-		ExpiresAt:      time.Now().Add(30 * 24 * time.Hour),
-	}); err != nil {
-		t.Fatalf("saving refresh token: %v", err)
-	}
+	storedRefresh := signTestRefreshToken(t, h, testClientID("client-a"), "alice", time.Now().Add(30 * 24 * time.Hour))
 
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
-		"refresh_token": {"rt-for-client-a"},
-		"client_id":     {"client-b"},
+		"refresh_token": {storedRefresh},
+		"client_id":     {testClientID("client-b")},
 	}
 
 	rec := httptest.NewRecorder()

@@ -99,3 +99,22 @@ func TestResolveSecretsFromEnv(t *testing.T) {
 		}
 	})
 }
+
+func TestMissingStreamableFlags(t *testing.T) {
+	t.Parallel()
+
+	flags := cliFlags{
+		githubClientID: "id", githubClientSec: "secret", authIssuer: "https://mcp.example.com",
+		allowedUsers: "alice", jwtSecret: "jwt",
+	}
+
+	if missing := missingStreamableFlags(flags); len(missing) != 0 {
+		t.Fatalf("expected nothing missing, got %v", missing)
+	}
+
+	flags.allowedUsers = " , "
+
+	if missing := missingStreamableFlags(flags); len(missing) != 1 || missing[0] != "--allowed-users" {
+		t.Fatalf("an empty allowlist must be refused, got %v", missing)
+	}
+}

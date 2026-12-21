@@ -1,5 +1,7 @@
 # intervals-icu-mcp
 
+> Based on [0xalexb/intervals-icu-mcp](https://github.com/0xalexb/intervals-icu-mcp) v0.2.1. Fly.io deployment and the list of changes: [DEPLOY.md](DEPLOY.md).
+
 A Model Context Protocol (MCP) server for [Intervals.icu](https://intervals.icu), built in Go. Supports stdio (default) and streamable HTTP transport modes.
 
 ## Requirements
@@ -16,6 +18,7 @@ Set the following environment variables before running the server:
 |----------|----------|-------------|
 | `INTERVALS_API_KEY` | Yes | Your Intervals.icu API key (used for Basic auth) |
 | `INTERVALS_ATHLETE_ID` | Yes | Your Intervals.icu athlete ID (e.g., `i12345`) |
+| `GITHUB_CLIENT_ID` | No | GitHub OAuth app client ID (fallback when `--github-client-id` flag is empty) |
 | `GITHUB_CLIENT_SECRET` | No | GitHub OAuth app client secret (fallback when `--github-client-secret` flag is empty) |
 | `JWT_SECRET` | No | HMAC-SHA256 signing key for JWT tokens (fallback when `--jwt-secret` flag is empty) |
 
@@ -34,7 +37,8 @@ go run ./src/... --transport streamable --address 127.0.0.1:8080 \
   --github-client-id <your-github-client-id> \
   --github-client-secret <your-github-client-secret> \
   --auth-issuer http://localhost:8080 \
-  --allowed-users your-github-username
+  --allowed-users your-github-username \
+  --jwt-secret <random string, 32 characters or more>
 ```
 
 The MCP endpoint is served at `/mcp` (not configurable). When using the streamable transport, the endpoint is served behind a middleware stack that provides:
@@ -55,8 +59,9 @@ The MCP endpoint is served at `/mcp` (not configurable). When using the streamab
 | `--allowed-origins` | _(empty)_ | Comma-separated list of allowed CORS origins as full URLs (e.g., `http://localhost:3000,https://example.com`) |
 | `--github-client-id` | _(empty)_ | GitHub OAuth app client ID (required for streamable) |
 | `--github-client-secret` | _(empty)_ | GitHub OAuth app client secret (required for streamable; falls back to `GITHUB_CLIENT_SECRET` env var) |
-| `--allowed-users` | _(empty)_ | Comma-separated allowed GitHub usernames (empty = allow all authenticated users) |
-| `--jwt-secret` | _(empty)_ | HMAC-SHA256 signing key for JWT tokens (auto-generated if empty; falls back to `JWT_SECRET` env var) |
+| `--allowed-users` | _(empty)_ | Comma-separated allowed GitHub usernames (required for streamable) |
+| `--allowed-redirect-uris` | _(empty)_ | Comma-separated OAuth client redirect URIs that may be registered, exact match (empty = any) |
+| `--jwt-secret` | _(empty)_ | HMAC-SHA256 signing key for JWT tokens (required for streamable; falls back to `JWT_SECRET` env var) |
 | `--auth-issuer` | _(empty)_ | Issuer URL for the OAuth authorization server (required for streamable). Must be a full URL with http/https scheme |
 
 ### Authentication (streamable transport)
@@ -122,7 +127,9 @@ docker run --rm -p 8080:8080 \
   -e GITHUB_CLIENT_SECRET=... \
   -e JWT_SECRET=... \
   ghcr.io/0xalexb/intervals-icu-mcp:latest \
+  --transport streamable --address 0.0.0.0:8080 \
   --github-client-id <id> \
+  --allowed-users <your-github-username> \
   --auth-issuer https://mcp.example.com
 ```
 

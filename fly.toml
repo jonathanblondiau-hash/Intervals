@@ -1,0 +1,32 @@
+# Le nom de l'app fixe l'URL publique : s'il change, adapter aussi --auth-issuer
+# ci-dessous et l'URL de callback de l'app OAuth GitHub.
+app = "intervals-mcp-jb"
+primary_region = "cdg"
+
+[build]
+  dockerfile = "Dockerfile"
+
+# Aucun secret ici : INTERVALS_API_KEY, INTERVALS_ATHLETE_ID, GITHUB_CLIENT_ID,
+# GITHUB_CLIENT_SECRET et JWT_SECRET sont des secrets Fly (voir DEPLOY.md).
+[processes]
+  app = "--transport streamable --address 0.0.0.0:8080 --auth-issuer https://intervals-mcp-jb.fly.dev --allowed-users jonathanblondiau-hash --allowed-redirect-uris https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback"
+
+[http_service]
+  processes = ["app"]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/.well-known/oauth-authorization-server"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "5s"
+
+[[vm]]
+  processes = ["app"]
+  size = "shared-cpu-1x"
+  memory = "256mb"

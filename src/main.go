@@ -30,6 +30,7 @@ type cliFlags struct {
 	githubClientID string
 	githubClientSec string
 	allowedUsers   string
+	redirectURIs   string
 	jwtSecret      string
 	authIssuer     string
 }
@@ -52,7 +53,9 @@ func parseFlags() cliFlags {
 	flag.StringVar(&flags.githubClientSec, "github-client-secret", "",
 		"GitHub OAuth app client secret.")
 	flag.StringVar(&flags.allowedUsers, "allowed-users", "",
-		"Comma-separated list of allowed GitHub usernames.")
+		"Comma-separated list of allowed GitHub usernames (required for streamable).")
+	flag.StringVar(&flags.redirectURIs, "allowed-redirect-uris", "",
+		"Comma-separated OAuth client redirect URIs that may be registered (empty = any).")
 	flag.StringVar(&flags.jwtSecret, "jwt-secret", "",
 		"HMAC-SHA256 signing key for JWT tokens (auto-generated if empty).")
 	flag.StringVar(&flags.authIssuer, "auth-issuer", "",
@@ -67,6 +70,10 @@ func parseFlags() cliFlags {
 // resolveSecretsFromEnv fills in empty secret fields from environment variables.
 // This allows secrets to be provided without CLI flag exposure in process listings.
 func resolveSecretsFromEnv(flags *cliFlags) {
+	if flags.githubClientID == "" {
+		flags.githubClientID = os.Getenv("GITHUB_CLIENT_ID")
+	}
+
 	if flags.githubClientSec == "" {
 		flags.githubClientSec = os.Getenv("GITHUB_CLIENT_SECRET")
 	}
@@ -113,6 +120,7 @@ func main() {
 			fx.Supply(auth.GitHubClientID(flags.githubClientID)),
 			fx.Supply(auth.GitHubClientSecret(flags.githubClientSec)),
 			fx.Supply(auth.RawAllowedUsers(flags.allowedUsers)),
+			fx.Supply(auth.RawAllowedRedirectURIs(flags.redirectURIs)),
 			fx.Supply(auth.RawJWTSecret(flags.jwtSecret)),
 			fx.Supply(auth.RawIssuer(flags.authIssuer)),
 		))
@@ -128,6 +136,18 @@ func validateStreamableFlags(transport app.Transport, flags cliFlags) {
 		return
 	}
 
+	if missing := missingStreamableFlags(flags); len(missing) > 0 {
+		_, _ = fmt.Fprintf(os.Stderr,
+			"streamable transport requires flags: %s\n", strings.Join(missing, ", "))
+
+		os.Exit(1)
+	}
+}
+
+// missingStreamableFlags lists the required settings that have no value. The
+// allowlist and the JWT secret are required so that a configuration mistake neither
+// opens the server to every GitHub user nor invalidates sessions at each restart.
+func missingStreamableFlags(flags cliFlags) []string {
 	type requiredFlag struct {
 		name  string
 		value string
@@ -137,6 +157,8 @@ func validateStreamableFlags(transport app.Transport, flags cliFlags) {
 		{"--github-client-id", flags.githubClientID},
 		{"--github-client-secret", flags.githubClientSec},
 		{"--auth-issuer", flags.authIssuer},
+		{"--allowed-users", strings.Join(auth.NewAllowedUsers(auth.RawAllowedUsers(flags.allowedUsers)), ",")},
+		{"--jwt-secret", flags.jwtSecret},
 	}
 
 	var missing []string
@@ -147,10 +169,5 @@ func validateStreamableFlags(transport app.Transport, flags cliFlags) {
 		}
 	}
 
-	if len(missing) > 0 {
-		_, _ = fmt.Fprintf(os.Stderr,
-			"streamable transport requires flags: %s\n", strings.Join(missing, ", "))
-
-		os.Exit(1)
-	}
+	return missing
 }

@@ -2,8 +2,6 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,8 +12,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 )
-
-const refreshTokenLength = 32
 
 var errTokenVerification = errors.New("token verification failed")
 
@@ -54,19 +50,6 @@ func IssueAccessToken(
 	}
 
 	return signed, nil
-}
-
-// IssueRefreshToken generates a cryptographically random 32-byte base64url-encoded
-// refresh token.
-func IssueRefreshToken() (string, error) {
-	buf := make([]byte, refreshTokenLength)
-
-	_, err := rand.Read(buf)
-	if err != nil {
-		return "", fmt.Errorf("generating refresh token: %w", err)
-	}
-
-	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 // NewTokenVerifier creates an auth.TokenVerifier that validates JWT access tokens

@@ -26,6 +26,7 @@ func TestModule_ProvidesServer_Streamable(t *testing.T) {
 		fx.Supply(auth.GitHubClientID("test-client-id")),
 		fx.Supply(auth.GitHubClientSecret("test-client-secret")),
 		fx.Supply(auth.RawAllowedUsers("")),
+		fx.Supply(auth.RawAllowedRedirectURIs("")),
 		fx.Supply(auth.RawJWTSecret("")),
 		fx.Supply(auth.RawIssuer("http://localhost:8080")),
 		fx.Decorate(func() *intervals.Client { return testClient }),

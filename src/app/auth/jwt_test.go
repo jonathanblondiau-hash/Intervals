@@ -127,37 +127,6 @@ func TestIssueAccessToken_UniqueJTI(t *testing.T) {
 	}
 }
 
-func TestIssueRefreshToken_NonEmpty(t *testing.T) {
-	t.Parallel()
-
-	token, err := IssueRefreshToken()
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if token == "" {
-		t.Fatal("expected non-empty refresh token")
-	}
-}
-
-func TestIssueRefreshToken_UniqueTokens(t *testing.T) {
-	t.Parallel()
-
-	token1, err := IssueRefreshToken()
-	if err != nil {
-		t.Fatalf("unexpected error issuing token 1: %v", err)
-	}
-
-	token2, err := IssueRefreshToken()
-	if err != nil {
-		t.Fatalf("unexpected error issuing token 2: %v", err)
-	}
-
-	if token1 == token2 {
-		t.Fatal("expected unique refresh tokens")
-	}
-}
-
 func TestNewTokenVerifier_ValidToken(t *testing.T) {
 	t.Parallel()
 

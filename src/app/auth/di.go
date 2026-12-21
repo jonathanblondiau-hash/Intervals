@@ -9,6 +9,7 @@ import (
 // Module provides all OAuth authentication components via DI.
 var Module = fx.Module("auth", //nolint:gochecknoglobals // fx.Module as package variable is the standard DI pattern.
 	fx.Provide(NewAllowedUsers),
+	fx.Provide(NewAllowedRedirectURIs),
 	fx.Provide(NewValidatedIssuer),
 	fx.Provide(NewJWTSecret),
 	fx.Provide(NewStore),
